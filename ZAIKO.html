@@ -1,0 +1,1433 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>在庫管理システム</title>
+  
+  <!-- Tailwind CSS (デザインを整えるためのライブラリ) -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- QRコードスキャナーライブラリ (事前読み込みに変更) -->
+  <script src="https://unpkg.com/html5-qrcode" type="text/javascript"></script>
+
+  <!-- ブラウザ上でReactやFirebaseを読み込むための設定 -->
+  <script type="importmap">
+    {
+      "imports": {
+        "react": "https://esm.sh/react@18.2.0",
+        "react-dom/client": "https://esm.sh/react-dom@18.2.0/client",
+        "lucide-react": "https://esm.sh/lucide-react@0.292.0?external=react",
+        "firebase/app": "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js",
+        "firebase/auth": "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js",
+        "firebase/firestore": "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js"
+      }
+    }
+  </script>
+
+  <!-- Babel (ブラウザでReactのコードを動かすための翻訳ツール) -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+</head>
+<body class="bg-gray-50 text-gray-900 font-sans selection:bg-black selection:text-white">
+  
+  <!-- ここにアプリの画面が表示されます -->
+  <div id="root"></div>
+
+  <!-- システムのコード本体 -->
+  <script type="text/babel" data-type="module">
+    import React, { useState, useEffect, useMemo, useRef } from 'react';
+    import { createRoot } from 'react-dom/client';
+    import { initializeApp } from 'firebase/app';
+    import { getAuth, signInAnonymously, onAuthStateChanged } from 'firebase/auth'; 
+    import { getFirestore, collection, onSnapshot, doc, setDoc, addDoc, updateDoc, writeBatch, deleteDoc } from 'firebase/firestore';
+    import { 
+      LayoutDashboard, Package, ArrowDownToLine, ArrowUpFromLine, 
+      ClipboardCheck, History, Settings, QrCode, AlertCircle, 
+      CheckCircle2, Plus, Search, Camera, X, Trash2, Printer, UploadCloud, FileText, Image as ImageIcon, MapPin, Wrench, ChevronDown, ChevronUp, FileBarChart
+    } from 'lucide-react';
+
+    // =====================================================================
+    // Firebaseの設定
+    // =====================================================================
+    const firebaseConfig = {
+      apiKey: "AIzaSyB0-N-a4Zlw0LTXlh9Dmwz6ONyTz4CJSP8", 
+      authDomain: "zaiko-sistem.firebaseapp.com",
+      projectId: "zaiko-sistem",
+      storageBucket: "zaiko-sistem.firebasestorage.app",
+      messagingSenderId: "618628436145",
+      appId: "1:618628436145:web:84620cedf79dc9c1d8d290"
+    };
+
+    const app = initializeApp(firebaseConfig);
+    const auth = getAuth(app);
+    const db = getFirestore(app);
+    const appId = 'my-company-inventory';
+
+    // --- Helper Functions ---
+    const extractIdFromQR = (text) => {
+      try {
+        const url = new URL(text);
+        return url.searchParams.get('scannedId') || text;
+      } catch {
+        return text;
+      }
+    };
+
+    const generateQRCodeUrl = (data) => `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(data)}`;
+
+    // --- Main App Component ---
+    function App() {
+      const [user, setUser] = useState(null);
+      const [activeTab, setActiveTab] = useState('dashboard');
+      const [loading, setLoading] = useState(true);
+      const [appError, setAppError] = useState(null);
+      
+      const [mobileScannedId, setMobileScannedId] = useState(null);
+
+      const [items, setItems] = useState([]);
+      const [batches, setBatches] = useState([]);
+      const [transactions, setTransactions] = useState([]);
+      const [stocktakeReports, setStocktakeReports] = useState([]);
+
+      useEffect(() => {
+        const params = new URLSearchParams(window.location.search);
+        const scannedId = params.get('scannedId');
+        if (scannedId) {
+          setMobileScannedId(scannedId);
+        }
+
+        const initAuth = async () => {
+          try {
+            await signInAnonymously(auth);
+          } catch (error) {
+            console.error("Auth error:", error);
+            setAppError({
+              title: "Firebase 認証エラー",
+              message: "Firebaseへの接続に失敗しました。",
+              details: error.message,
+              resolution: "Firebaseコンソールの「Authentication」にて、「匿名（Anonymous）」が有効になっているか確認してください。"
+            });
+          }
+        };
+        initAuth();
+
+        const unsubscribe = onAuthStateChanged(auth, (u) => {
+          setUser(u);
+          setLoading(false);
+        });
+        return () => unsubscribe();
+      }, []);
+
+      useEffect(() => {
+        if (!user) return;
+
+        const itemsRef = collection(db, 'artifacts', appId, 'public', 'data', 'items');
+        const batchesRef = collection(db, 'artifacts', appId, 'public', 'data', 'batches');
+        const txRef = collection(db, 'artifacts', appId, 'public', 'data', 'transactions');
+        const reportsRef = collection(db, 'artifacts', appId, 'public', 'data', 'stocktakes');
+
+        const handleFirestoreError = (err) => {
+          console.error("Firestore Error:", err);
+          if (err.code === 'permission-denied') {
+            setAppError({
+              title: "Firestore 権限エラー",
+              message: "データベースの読み書き権限がありません。",
+              details: err.message,
+              resolution: "Firebaseコンソールの「Firestore Database」＞「ルール (Rules)」タブを開き、以下のテスト用ルールに書き換えて「公開」をクリックしてください。\n\nrules_version = '2';\nservice cloud.firestore {\n  match /databases/{database}/documents {\n    match /{document=**} {\n      allow read, write: if true;\n    }\n  }\n}"
+            });
+          } else {
+            setAppError({
+              title: "データベース エラー",
+              message: "データの取得中にエラーが発生しました。",
+              details: err.message
+            });
+          }
+        };
+
+        const unsubItems = onSnapshot(itemsRef, (snap) => setItems(snap.docs.map(d => ({ id: d.id, ...d.data() }))), handleFirestoreError);
+        const unsubBatches = onSnapshot(batchesRef, (snap) => setBatches(snap.docs.map(d => ({ id: d.id, ...d.data() }))), handleFirestoreError);
+        const unsubTx = onSnapshot(txRef, (snap) => setTransactions(snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => b.timestamp - a.timestamp)), handleFirestoreError);
+        const unsubReports = onSnapshot(reportsRef, (snap) => setStocktakeReports(snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => b.timestamp - a.timestamp)), handleFirestoreError);
+
+        return () => { unsubItems(); unsubBatches(); unsubTx(); unsubReports(); };
+      }, [user]);
+
+      const stockLevels = useMemo(() => {
+        const levels = {};
+        items.forEach(item => levels[item.id] = 0);
+        batches.forEach(b => {
+          if (levels[b.itemId] !== undefined) {
+            levels[b.itemId] += b.quantity;
+          }
+        });
+        return levels;
+      }, [items, batches]);
+
+      const alertItems = useMemo(() => {
+        return items.filter(item => stockLevels[item.id] <= (item.threshold || 0));
+      }, [items, stockLevels]);
+
+      if (appError) {
+        return (
+          <div className="min-h-screen bg-gray-100 flex items-center justify-center p-6 font-sans">
+            <div className="bg-white border-4 border-red-600 p-8 max-w-2xl w-full shadow-[8px_8px_0px_0px_rgba(220,38,38,1)]">
+              <div className="flex items-center gap-3 text-red-600 mb-4">
+                <AlertCircle size={40} />
+                <h1 className="text-2xl font-black">{appError.title}</h1>
+              </div>
+              <p className="font-bold text-lg mb-4">{appError.message}</p>
+              {appError.resolution && (
+                <div className="bg-red-50 border border-red-200 p-4 mb-4">
+                  <h3 className="font-bold text-red-800 mb-2">【解決方法】</h3>
+                  <pre className="whitespace-pre-wrap text-sm text-red-900 font-mono">{appError.resolution}</pre>
+                </div>
+              )}
+              <details className="mt-4">
+                <summary className="cursor-pointer text-gray-500 font-bold hover:text-black">エラーの詳細を開く</summary>
+                <pre className="mt-2 text-xs bg-gray-100 p-4 border border-gray-300 text-gray-700 overflow-x-auto">{appError.details}</pre>
+              </details>
+              <button onClick={() => window.location.reload()} className="mt-8 w-full bg-black text-white font-bold py-3 hover:bg-gray-800 transition-colors">
+                画面を再読み込みする
+              </button>
+            </div>
+          </div>
+        );
+      }
+
+      if (loading) return <div className="min-h-screen flex items-center justify-center bg-white text-black font-sans font-bold text-xl">Firebaseに接続中...</div>;
+
+      if (mobileScannedId) {
+        return (
+          <MobileActionView 
+            scannedId={mobileScannedId} items={items} stockLevels={stockLevels} batches={batches} user={user}
+            onClose={() => { window.history.replaceState({}, document.title, window.location.pathname); setMobileScannedId(null); }}
+          />
+        );
+      }
+
+      const navItems = [
+        { id: 'dashboard', label: 'ダッシュボード', icon: LayoutDashboard },
+        { id: 'inbound', label: '入庫処理', icon: ArrowDownToLine },
+        { id: 'outbound', label: '出庫処理', icon: ArrowUpFromLine },
+        { id: 'history', label: '入出庫履歴', icon: History },
+        { id: 'stocktake', label: '棚卸・報告書', icon: ClipboardCheck },
+        { id: 'items', label: '商品マスタ', icon: Package },
+      ];
+
+      return (
+        <div className="flex h-screen bg-gray-50 text-gray-900 font-sans selection:bg-black selection:text-white">
+          {/* Sidebar */}
+          <aside className="w-64 bg-black text-white flex flex-col shadow-2xl z-10 overflow-y-auto">
+            <div className="p-6 border-b border-gray-800">
+              <h1 className="text-xl font-bold tracking-widest uppercase flex items-center gap-2">
+                <Package size={24} />
+                StockFlow
+              </h1>
+              <p className="text-xs text-gray-400 mt-1 tracking-wider">Manufacturing Inventory</p>
+            </div>
+            <nav className="flex-1 py-4">
+              {navItems.map(item => (
+                <button
+                  key={item.id}
+                  onClick={() => setActiveTab(item.id)}
+                  className={`w-full flex items-center gap-3 px-6 py-3 text-sm transition-colors ${
+                    activeTab === item.id 
+                      ? 'bg-white text-black font-bold border-r-4 border-black' 
+                      : 'text-gray-400 hover:bg-gray-900 hover:text-white'
+                  }`}
+                >
+                  <item.icon size={18} />
+                  {item.label}
+                </button>
+              ))}
+            </nav>
+            <div className="p-4 border-t border-gray-800 text-xs text-gray-500 break-all">
+              User: {user?.uid}
+            </div>
+          </aside>
+
+          {/* Main Content */}
+          <main className="flex-1 overflow-y-auto p-8 relative">
+            <div className="max-w-6xl mx-auto pb-12">
+              {activeTab === 'dashboard' && <Dashboard items={items} stockLevels={stockLevels} alertItems={alertItems} transactions={transactions} />}
+              {activeTab === 'items' && <ItemsMaster items={items} stockLevels={stockLevels} batches={batches} user={user} />}
+              {activeTab === 'inbound' && <ScanInOut mode="in" items={items} stockLevels={stockLevels} user={user} batches={batches} />}
+              {activeTab === 'outbound' && <ScanInOut mode="out" items={items} stockLevels={stockLevels} user={user} batches={batches} />}
+              {activeTab === 'stocktake' && <Stocktake items={items} stockLevels={stockLevels} batches={batches} user={user} stocktakeReports={stocktakeReports} />}
+              {activeTab === 'history' && <TransactionHistory transactions={transactions} items={items} />}
+            </div>
+          </main>
+        </div>
+      );
+    }
+
+    // ==========================================
+    // Dashboard View
+    // ==========================================
+    function Dashboard({ items, stockLevels, alertItems, transactions }) {
+      const recentTx = transactions.slice(0, 5);
+      return (
+        <div className="space-y-6">
+          <header className="mb-8 border-b-2 border-black pb-4">
+            <h2 className="text-3xl font-black tracking-tight">ダッシュボード</h2>
+            <p className="text-gray-500 mt-1">システムの全体状況を把握します。</p>
+          </header>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+            <StatCard title="登録商品数" value={items.length} icon={Package} />
+            <StatCard title="総在庫アイテム数" value={Object.values(stockLevels).reduce((a, b) => a + b, 0)} icon={LayoutDashboard} />
+            <StatCard title="在庫アラート" value={alertItems.length} icon={AlertCircle} highlight={alertItems.length > 0} />
+          </div>
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 mt-8">
+            <div className="bg-white border border-black p-6 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)]">
+              <h3 className="text-lg font-bold border-b border-gray-200 pb-2 mb-4 flex items-center gap-2">
+                <AlertCircle size={20} className={alertItems.length > 0 ? "text-red-600" : "text-black"} />発注点割れアラート
+              </h3>
+              {alertItems.length === 0 ? ( <p className="text-sm text-gray-500 flex items-center gap-2"><CheckCircle2 size={16} /> 問題のある商品はありません。</p>
+              ) : (
+                <ul className="space-y-3 max-h-64 overflow-y-auto">
+                  {alertItems.map(item => (
+                    <li key={item.id} className="flex justify-between items-center p-3 bg-gray-50 border border-gray-200">
+                      <span className="font-medium">{item.name}</span>
+                      <div className="text-right">
+                        <span className="text-red-600 font-bold text-lg">{stockLevels[item.id]}</span>
+                        <span className="text-gray-500 text-xs ml-1">/ {item.threshold}</span>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            <div className="bg-white border border-black p-6 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)]">
+              <h3 className="text-lg font-bold border-b border-gray-200 pb-2 mb-4 flex items-center gap-2"><History size={20} /> 最近の動き</h3>
+              <ul className="space-y-3">
+                {recentTx.length === 0 ? ( <p className="text-sm text-gray-500">履歴がありません。</p>
+                ) : (
+                  recentTx.map(tx => {
+                    const item = items.find(i => i.id === tx.itemId);
+                    const isInc = tx.type === 'in' || (tx.type === 'adjustment' && tx.quantity > 0);
+                    return (
+                      <li key={tx.id} className="flex justify-between items-center text-sm border-b border-gray-100 pb-2">
+                        <div>
+                          <span className={`inline-block w-12 text-center text-xs font-bold py-1 mr-2 border ${tx.type === 'in' ? 'bg-black text-white border-black' : tx.type === 'out' ? 'bg-white text-black border-black' : 'bg-gray-200 text-black border-gray-400'}`}>
+                            {tx.type === 'in' ? '入庫' : tx.type === 'out' ? '出庫' : '棚卸'}
+                          </span>
+                          <span>{item ? item.name : '不明な商品'}</span>
+                        </div>
+                        <div className="text-right">
+                          <span className={`font-bold`}>{isInc ? '+' : ''}{tx.quantity}</span>
+                          <div className="text-xs text-gray-500">{new Date(tx.timestamp).toLocaleString('ja-JP', { month:'short', day:'numeric', hour:'2-digit', minute:'2-digit' })}</div>
+                        </div>
+                      </li>
+                    );
+                  })
+                )}
+              </ul>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    function StatCard({ title, value, icon: Icon, highlight }) {
+      return (
+        <div className={`p-6 border-2 transition-transform hover:-translate-y-1 ${highlight ? 'border-black bg-black text-white shadow-[4px_4px_0px_0px_rgba(220,38,38,1)]' : 'border-black bg-white shadow-[4px_4px_0px_0px_rgba(0,0,0,1)]'}`}>
+          <div className="flex justify-between items-start">
+            <div>
+              <p className={`text-sm font-bold mb-1 ${highlight ? 'text-gray-300' : 'text-gray-500'}`}>{title}</p>
+              <h4 className="text-4xl font-black">{value}</h4>
+            </div>
+            <Icon size={32} className={highlight ? 'text-white' : 'text-gray-300'} />
+          </div>
+        </div>
+      );
+    }
+
+    // ==========================================
+    // Items Master
+    // ==========================================
+    function ItemsMaster({ items, stockLevels, batches, user }) {
+      const [isModalOpen, setModalOpen] = useState(false);
+      const [isCsvModalOpen, setCsvModalOpen] = useState(false);
+      const [isDragging, setIsDragging] = useState(false);
+      const [uploadMessage, setUploadMessage] = useState('');
+      const [printItem, setPrintItem] = useState(null);
+      const [formData, setFormData] = useState({ id: '', name: '', spec1: '', spec2: '', threshold: 10, wip: 0, allocated: 0, price: 0, material: '', location: '', drawingUrl: '', imageUrl: '' });
+      const fileInputRef = useRef(null);
+
+      const handleSave = async (e) => {
+        e.preventDefault();
+        if (!formData.id || !formData.name) return;
+        try {
+          const itemRef = doc(collection(db, 'artifacts', appId, 'public', 'data', 'items'), formData.id);
+          await setDoc(itemRef, {
+            name: formData.name, spec1: formData.spec1, spec2: formData.spec2, material: formData.material, location: formData.location, drawingUrl: formData.drawingUrl, imageUrl: formData.imageUrl,
+            threshold: Number(formData.threshold), wip: Number(formData.wip), allocated: Number(formData.allocated), price: Number(formData.price), updatedAt: Date.now()
+          }, { merge: true });
+          setModalOpen(false);
+        } catch (err) { alert("保存に失敗しました"); }
+      };
+      
+      const handleDelete = async (id) => {
+        if (confirm(`品番: ${id} を削除してもよろしいですか？`)) {
+          try { await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'items', id)); } catch (err) { alert("削除に失敗しました。"); }
+        }
+      };
+
+      const processFile = (file) => {
+        if (!file.name.toLowerCase().endsWith('.csv')) {
+          setUploadMessage('エラー: CSVファイルをアップロードしてください。');
+          return;
+        }
+        setUploadMessage('読み込み中...');
+        const reader = new FileReader();
+        reader.readAsText(file, 'Shift_JIS'); 
+        reader.onload = async (event) => {
+          try {
+            const text = event.target.result;
+            const lines = text.split(/\r?\n/).filter(line => line.trim() !== '');
+            if (lines.length < 2) throw new Error('データがありません');
+            
+            const parseCSVLine = (lineText) => {
+              let cols = []; let inQuotes = false; let currentCol = '';
+              for(let i=0; i<lineText.length; i++) {
+                let char = lineText[i];
+                if(char === '"') inQuotes = !inQuotes;
+                else if(char === ',' && !inQuotes) { cols.push(currentCol); currentCol = ''; }
+                else { currentCol += char; }
+              }
+              cols.push(currentCol);
+              return cols.map(c => c.replace(/^"|"$/g, '').trim());
+            };
+
+            const headers = parseCSVLine(lines[0]);
+            const idIdx = headers.findIndex(h => h.includes('品目CD') || h.includes('ID') || h === '品番');
+            const nameIdx = headers.findIndex(h => h.includes('品名') || h.includes('商品名') || h === '名前');
+            const spec1Idx = headers.findIndex(h => h === '仕様１' || h === '仕様1');
+            const spec2Idx = headers.findIndex(h => h === '仕様２' || h === '仕様2');
+            const thresholdIdx = headers.findIndex(h => h.includes('発注点'));
+            const stockIdx = headers.findIndex(h => h.includes('現在庫') || h === '在庫数');
+            const wipIdx = headers.findIndex(h => h.includes('仕掛数'));
+            const allocIdx = headers.findIndex(h => h.includes('引当数'));
+            const priceIdx = headers.findIndex(h => h.includes('単価'));
+            const materialIdx = headers.findIndex(h => h.includes('材質'));
+            const locationIdx = headers.findIndex(h => h.includes('保管場所'));
+            const drawingUrlIdx = headers.findIndex(h => h.includes('図面URL') || h.includes('図面'));
+
+            if (idIdx === -1 || nameIdx === -1) throw new Error('品番または品名の列が見つかりません');
+
+            let batch = writeBatch(db);
+            let count = 0;
+            let opCount = 0;
+
+            for (let i = 1; i < lines.length; i++) {
+              const cols = parseCSVLine(lines[i]);
+              if (cols.length <= idIdx || !cols[idIdx]) continue;
+
+              const id = cols[idIdx];
+              const name = cols[nameIdx] || '名称未設定';
+              const spec1 = spec1Idx !== -1 ? cols[spec1Idx] : '';
+              const spec2 = spec2Idx !== -1 ? cols[spec2Idx] : '';
+              const threshold = thresholdIdx !== -1 ? Number(cols[thresholdIdx]) || 0 : 10;
+              const csvStock = stockIdx !== -1 ? Number(cols[stockIdx]) : null;
+              const wip = wipIdx !== -1 ? Number(cols[wipIdx]) || 0 : 0;
+              const allocated = allocIdx !== -1 ? Number(cols[allocIdx]) || 0 : 0;
+              const price = priceIdx !== -1 ? Number(cols[priceIdx]) || 0 : 0;
+              const material = materialIdx !== -1 ? cols[materialIdx] : '';
+              const location = locationIdx !== -1 ? cols[locationIdx] : '';
+              const drawingUrl = drawingUrlIdx !== -1 ? cols[drawingUrlIdx] : '';
+
+              const itemRef = doc(collection(db, 'artifacts', appId, 'public', 'data', 'items'), id);
+              
+              batch.set(itemRef, {
+                name, spec1, spec2, material, location, drawingUrl,
+                threshold, wip, allocated, price, updatedAt: Date.now()
+              }, { merge: true }); 
+              opCount++;
+              
+              if (csvStock !== null && !isNaN(csvStock)) {
+                const currentStock = stockLevels[id] || 0;
+                const diff = csvStock - currentStock;
+                if (diff !== 0) {
+                  const now = Date.now();
+                  if (diff > 0) {
+                    const batchDocRef = doc(collection(db, 'artifacts', appId, 'public', 'data', 'batches'));
+                    batch.set(batchDocRef, { itemId: id, quantity: diff, receivedAt: now, note: 'CSV一括登録' });
+                    opCount++;
+                  } else if (diff < 0) {
+                    let qtyToRemove = Math.abs(diff);
+                    const itemBatches = batches.filter(b => b.itemId === id && b.quantity > 0).sort((a, b) => a.receivedAt - b.receivedAt);
+                    for (const b of itemBatches) {
+                      if (qtyToRemove <= 0) break;
+                      const bRef = doc(db, 'artifacts', appId, 'public', 'data', 'batches', b.id);
+                      if (b.quantity <= qtyToRemove) {
+                        batch.update(bRef, { quantity: 0 });
+                        qtyToRemove -= b.quantity;
+                      } else {
+                        batch.update(bRef, { quantity: b.quantity - qtyToRemove });
+                        qtyToRemove = 0;
+                      }
+                      opCount++;
+                    }
+                  }
+                  const txDocRef = doc(collection(db, 'artifacts', appId, 'public', 'data', 'transactions'));
+                  batch.set(txDocRef, { type: 'adjustment', itemId: id, quantity: diff, timestamp: now, userId: user?.uid || 'system', note: 'CSV一括登録による調整' });
+                  opCount++;
+                }
+              }
+              count++;
+              if(opCount >= 400) { await batch.commit(); batch = writeBatch(db); opCount = 0; }
+            }
+            if (opCount > 0) await batch.commit();
+            if (count > 0) {
+              setUploadMessage(`${count}件の商品マスタと在庫を登録・更新しました。`);
+              setTimeout(() => { setCsvModalOpen(false); setUploadMessage(''); }, 2000);
+            } else {
+              setUploadMessage('登録できるデータがありませんでした。');
+            }
+          } catch (err) {
+            console.error(err);
+            setUploadMessage(`エラー: ${err.message}`);
+          }
+        };
+        reader.onerror = () => { setUploadMessage('ファイルの読み込みに失敗しました。'); };
+      };
+
+      const handleDrop = (e) => { e.preventDefault(); setIsDragging(false); const file = e.dataTransfer.files[0]; if (file) processFile(file); };
+      const handleFileInput = (e) => { const file = e.target.files[0]; if (file) processFile(file); e.target.value = null; };
+      const getQRAppUrl = (id) => { const base = window.location.href.split('?')[0]; return `${base}?scannedId=${encodeURIComponent(id)}`; };
+
+      return (
+        <div className="space-y-6">
+          <header className="mb-8 border-b-2 border-black pb-4 flex justify-between items-end">
+            <div><h2 className="text-3xl font-black tracking-tight">商品マスタ</h2><p className="text-gray-500 mt-1">取り扱う商品の登録と管理、QRコードの発行を行います。</p></div>
+            <div className="flex gap-2">
+              <button onClick={() => setCsvModalOpen(true)} className="bg-white text-black border-2 border-black px-4 py-2 font-bold flex items-center gap-2 hover:bg-gray-100 transition-colors shadow-[2px_2px_0px_0px_rgba(0,0,0,1)]">
+                <UploadCloud size={18} /> CSV一括登録
+              </button>
+              <button onClick={() => { setFormData({ id: '', name: '', spec1: '', spec2: '', threshold: 10, wip: 0, allocated: 0, price: 0, material: '', location: '', drawingUrl: '', imageUrl: '' }); setModalOpen(true); }} className="bg-black text-white px-4 py-2 font-bold flex items-center gap-2 hover:bg-gray-800 transition-colors shadow-[2px_2px_0px_0px_rgba(156,163,175,1)]">
+                <Plus size={18} /> 新規登録
+              </button>
+            </div>
+          </header>
+
+          <div className="bg-white border border-black shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] overflow-x-auto">
+            <table className="w-full text-left border-collapse whitespace-nowrap">
+              <thead>
+                <tr className="bg-gray-100 border-b-2 border-black text-sm uppercase tracking-wider">
+                  <th className="p-3 font-bold">品番</th><th className="p-3 font-bold">品名</th><th className="p-3 font-bold">仕様1</th><th className="p-3 font-bold">仕様2</th>
+                  <th className="p-3 font-bold text-center">図面/写真</th><th className="p-3 font-bold text-center">発注点</th>
+                  <th className="p-3 font-bold text-right">在庫数</th><th className="p-3 font-bold text-right">仕掛数</th><th className="p-3 font-bold text-right">引当数</th>
+                  <th className="p-3 font-bold text-right">単価</th><th className="p-3 font-bold text-right">合計金額</th><th className="p-3 font-bold text-center">操作</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-200">
+                {items.length === 0 && (<tr><td colSpan="12" className="p-8 text-center text-gray-500">商品が登録されていません</td></tr>)}
+                {items.map(item => {
+                  const stock = stockLevels[item.id] || 0;
+                  const totalAmount = stock * (item.price || 0);
+                  return (
+                  <tr key={item.id} className="hover:bg-gray-50 transition-colors">
+                    <td className="p-3 font-mono text-sm">{item.id}</td><td className="p-3 font-bold">{item.name}</td>
+                    <td className="p-3 text-sm text-gray-600">{item.spec1}</td><td className="p-3 text-sm text-gray-600">{item.spec2}</td>
+                    <td className="p-3 text-center flex justify-center gap-1">
+                      {item.drawingUrl && <a href={item.drawingUrl} target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:text-blue-800" title="図面を見る"><FileText size={16}/></a>}
+                      {item.imageUrl && <a href={item.imageUrl} target="_blank" rel="noopener noreferrer" className="text-green-600 hover:text-green-800" title="写真を見る"><ImageIcon size={16}/></a>}
+                      {(!item.drawingUrl && !item.imageUrl) && <span className="text-gray-300">-</span>}
+                    </td>
+                    <td className="p-3 text-center text-gray-500">{item.threshold}</td>
+                    <td className="p-3 text-lg font-black text-right">{stock}</td><td className="p-3 text-right">{item.wip || 0}</td>
+                    <td className="p-3 text-right">{item.allocated || 0}</td><td className="p-3 text-right">¥{(item.price || 0).toLocaleString()}</td>
+                    <td className="p-3 text-right font-bold text-lg">¥{totalAmount.toLocaleString()}</td>
+                    <td className="p-3 text-center flex justify-center gap-2">
+                      <button onClick={() => { setFormData(item); setModalOpen(true); }} className="p-2 border border-black rounded hover:bg-black hover:text-white transition-colors" title="編集"><Settings size={18} /></button>
+                      <button onClick={() => setPrintItem(item)} className="p-2 border border-black rounded hover:bg-black hover:text-white transition-colors" title="QRコードを表示"><QrCode size={18} /></button>
+                      <button onClick={() => handleDelete(item.id)} className="p-2 border border-red-600 text-red-600 rounded hover:bg-red-600 hover:text-white transition-colors" title="削除"><Trash2 size={18} /></button>
+                    </td>
+                  </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Add/Edit Modal */}
+          {isModalOpen && (
+            <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4 overflow-y-auto">
+              <div className="bg-white border-2 border-black shadow-[8px_8px_0px_0px_rgba(0,0,0,1)] w-full max-w-2xl p-6 my-8">
+                <div className="flex justify-between items-center mb-6 border-b border-gray-200 pb-2">
+                  <h3 className="text-xl font-bold">商品情報 登録・編集</h3><button onClick={() => setModalOpen(false)}><X size={24} /></button>
+                </div>
+                <form onSubmit={handleSave} className="space-y-4">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div><label className="block text-sm font-bold mb-1">品番 (必須)</label><input type="text" required className="w-full border-2 border-black p-2 focus:outline-none focus:ring-2 focus:ring-gray-400" value={formData.id} onChange={e => setFormData({...formData, id: e.target.value})} /></div>
+                    <div><label className="block text-sm font-bold mb-1">品名 (必須)</label><input type="text" required className="w-full border-2 border-black p-2 focus:outline-none focus:ring-2 focus:ring-gray-400" value={formData.name} onChange={e => setFormData({...formData, name: e.target.value})} /></div>
+                    <div><label className="block text-sm font-bold mb-1">仕様1</label><input type="text" className="w-full border-2 border-black p-2 focus:outline-none focus:ring-2 focus:ring-gray-400" value={formData.spec1} onChange={e => setFormData({...formData, spec1: e.target.value})} /></div>
+                    <div><label className="block text-sm font-bold mb-1">仕様2</label><input type="text" className="w-full border-2 border-black p-2 focus:outline-none focus:ring-2 focus:ring-gray-400" value={formData.spec2} onChange={e => setFormData({...formData, spec2: e.target.value})} /></div>
+                    <div><label className="block text-sm font-bold mb-1">材質</label><input type="text" className="w-full border-2 border-black p-2 focus:outline-none focus:ring-2 focus:ring-gray-400" value={formData.material || ''} onChange={e => setFormData({...formData, material: e.target.value})} /></div>
+                    <div><label className="block text-sm font-bold mb-1">保管場所</label><input type="text" className="w-full border-2 border-black p-2 focus:outline-none focus:ring-2 focus:ring-gray-400" value={formData.location || ''} onChange={e => setFormData({...formData, location: e.target.value})} /></div>
+                    <div className="md:col-span-2"><label className="block text-sm font-bold mb-1">図面URL (リンク先)</label><input type="url" className="w-full border-2 border-black p-2 focus:outline-none focus:ring-2 focus:ring-gray-400" value={formData.drawingUrl || ''} onChange={e => setFormData({...formData, drawingUrl: e.target.value})} placeholder="https://..." /></div>
+                    <div className="md:col-span-2"><label className="block text-sm font-bold mb-1">写真/画像URL</label><input type="url" className="w-full border-2 border-black p-2 focus:outline-none focus:ring-2 focus:ring-gray-400" value={formData.imageUrl || ''} onChange={e => setFormData({...formData, imageUrl: e.target.value})} placeholder="https://..." /></div>
+                    <div><label className="block text-sm font-bold mb-1">発注点</label><input type="number" required min="0" className="w-full border-2 border-black p-2 focus:outline-none focus:ring-2 focus:ring-gray-400" value={formData.threshold} onChange={e => setFormData({...formData, threshold: e.target.value})} /></div>
+                    <div><label className="block text-sm font-bold mb-1">単価 (¥)</label><input type="number" min="0" className="w-full border-2 border-black p-2 focus:outline-none focus:ring-2 focus:ring-gray-400" value={formData.price} onChange={e => setFormData({...formData, price: e.target.value})} /></div>
+                  </div>
+                  <div className="pt-4"><button type="submit" className="w-full bg-black text-white font-bold py-3 hover:bg-gray-800 transition-colors">登録・更新する</button></div>
+                </form>
+              </div>
+            </div>
+          )}
+
+          {/* CSV Import Modal */}
+          {isCsvModalOpen && (
+            <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+              <div className="bg-white border-2 border-black shadow-[8px_8px_0px_0px_rgba(0,0,0,1)] w-full max-w-2xl p-6">
+                <div className="flex justify-between items-center mb-6 border-b border-gray-200 pb-2">
+                  <h3 className="text-xl font-bold flex items-center gap-2"><UploadCloud size={24} /> CSV一括登録</h3>
+                  <button onClick={() => { setCsvModalOpen(false); setUploadMessage(''); }}><X size={24} /></button>
+                </div>
+                <div 
+                  onClick={() => fileInputRef.current?.click()} onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }} onDragLeave={() => setIsDragging(false)} onDrop={handleDrop}
+                  className={`border-4 border-dashed p-12 flex flex-col items-center justify-center text-center transition-colors cursor-pointer ${isDragging ? 'border-black bg-gray-100' : 'border-gray-300 hover:border-black'}`}
+                >
+                  <input type="file" accept=".csv" ref={fileInputRef} onChange={handleFileInput} className="hidden" />
+                  <UploadCloud size={48} className={isDragging ? 'text-black mb-4' : 'text-gray-400 mb-4'} />
+                  <p className="font-bold text-xl mb-2">ここにCSVファイルをドラッグ＆ドロップ、またはクリックして選択</p>
+                  <p className="text-sm text-gray-500 mt-2">「品番」「品名」「仕様」「単価」等と「現在庫」を読み込みます。<br/><span className="text-red-500 font-bold mt-2 inline-block">【重要】単価が変更された場合は、元の品番を上書きせず「品番-1」のように新しい品番として登録してください。</span></p>
+                </div>
+                {uploadMessage && (<div className={`mt-6 p-4 font-bold text-sm text-center border-2 ${uploadMessage.includes('エラー') ? 'bg-red-50 text-red-600 border-red-600' : 'bg-black text-white border-black'}`}>{uploadMessage}</div>)}
+              </div>
+            </div>
+          )}
+
+          {/* QR Print Modal */}
+          {printItem && (
+            <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-50 p-4">
+              <div className="bg-white border-4 border-black p-8 max-w-sm w-full text-center shadow-2xl relative">
+                <button onClick={() => setPrintItem(null)} className="absolute top-2 right-2 p-1 hover:bg-gray-200"><X size={24} /></button>
+                <h3 className="text-2xl font-black mb-2">{printItem.name}</h3><p className="font-mono text-gray-500 mb-6">{printItem.id}</p>
+                <div className="bg-white p-4 inline-block border-2 border-gray-200 mb-6"><img src={generateQRCodeUrl(printItem.id)} alt="QR Code" className="w-48 h-48 object-contain" /></div>
+                <p className="text-sm font-bold text-black mb-4 bg-gray-100 p-2 border border-gray-300">スマホ等でこのシステムの「入庫/出庫スキャン」画面を開き、<br/>画面内のカメラスキャンから読み取ってください。</p>
+                <button onClick={() => { window.print(); }} className="w-full border-2 border-black py-3 font-bold flex items-center justify-center gap-2 hover:bg-black hover:text-white transition-colors"><Printer size={20} /> 印刷する</button>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // ==========================================
+    // Scan In/Out View
+    // ==========================================
+    function ScanInOut({ mode, items, stockLevels, user, batches }) {
+      const isOut = mode === 'out';
+      const [scannedId, setScannedId] = useState('');
+      const [quantity, setQuantity] = useState(1);
+      const [message, setMessage] = useState({ type: '', text: '' });
+      const [isProcessing, setIsProcessing] = useState(false);
+      
+      // === ここが競合を防ぐための修正の要です ===
+      useEffect(() => {
+        let scanner;
+        
+        const timer = setTimeout(() => {
+          try {
+            scanner = new window.Html5QrcodeScanner("reader", { fps: 10, qrbox: {width: 250, height: 250} }, false);
+            scanner.render(
+              (decodedText) => {
+                setScannedId(extractIdFromQR(decodedText));
+                if(scanner) scanner.pause(true);
+              },
+              () => {}
+            );
+          } catch(e) { console.error("Scanner init error:", e); }
+        }, 100);
+
+        return () => {
+          clearTimeout(timer);
+          if (scanner) scanner.clear().catch(e => console.error(e));
+        };
+      }, [mode]);
+
+      const selectedItem = useMemo(() => items.find(i => i.id === scannedId), [items, scannedId]);
+      const currentStock = stockLevels[scannedId] || 0;
+
+      const handleSubmit = async (e) => {
+        e.preventDefault();
+        if (!selectedItem || quantity <= 0 || isProcessing) return;
+
+        setIsProcessing(true);
+        setMessage({ type: '', text: '' });
+
+        try {
+          const qty = Number(quantity);
+          const now = Date.now();
+
+          if (isOut) {
+            if (currentStock < qty) throw new Error(`在庫が不足しています。現在庫: ${currentStock}`);
+            const itemBatches = batches.filter(b => b.itemId === scannedId && b.quantity > 0).sort((a, b) => a.receivedAt - b.receivedAt);
+            let remainingToFulfill = qty;
+
+            for (const batch of itemBatches) {
+              if (remainingToFulfill <= 0) break;
+              const batchRef = doc(db, 'artifacts', appId, 'public', 'data', 'batches', batch.id);
+              if (batch.quantity <= remainingToFulfill) {
+                await updateDoc(batchRef, { quantity: 0 });
+                remainingToFulfill -= batch.quantity;
+              } else {
+                await updateDoc(batchRef, { quantity: batch.quantity - remainingToFulfill });
+                remainingToFulfill = 0;
+              }
+            }
+          } else {
+            await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'batches'), {
+              itemId: scannedId, quantity: qty, receivedAt: now,
+            });
+          }
+
+          await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'transactions'), {
+            type: isOut ? 'out' : 'in', itemId: scannedId, quantity: qty, timestamp: now, userId: user.uid,
+          });
+
+          setMessage({ type: 'success', text: `${selectedItem.name} を ${qty}個 ${isOut ? '出庫' : '入庫'}しました。` });
+          setQuantity(1);
+          
+          setScannedId(''); // スキャン後はリセット
+        } catch (err) {
+          console.error(err);
+          setMessage({ type: 'error', text: err.message || "処理に失敗しました。" });
+        } finally {
+          setIsProcessing(false);
+        }
+      };
+
+      return (
+        <div className="space-y-6 max-w-4xl mx-auto">
+          <header className="mb-8 border-b-2 border-black pb-4 text-center">
+            <h2 className="text-3xl font-black tracking-tight flex items-center justify-center gap-3">
+              {isOut ? <ArrowUpFromLine size={32} /> : <ArrowDownToLine size={32} />}
+              {isOut ? '出庫スキャン' : '入庫スキャン'}
+            </h2>
+            <p className="text-gray-500 mt-2">画面のカメラエリアでQRコードを読み取るか、品番を手入力してください。</p>
+          </header>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
+            <div className="bg-white border-2 border-black p-4 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)]">
+              {/* React要素を置かずに空にしておく（外部ライブラリとの衝突回避） */}
+              <div id="reader" className="w-full min-h-[300px] bg-gray-100"></div>
+              
+              <div className="mt-4 pt-4 border-t border-gray-200">
+                <label className="block text-sm font-bold mb-2">品番を手動入力</label>
+                <div className="flex gap-2">
+                  <input 
+                    type="text" 
+                    className="flex-1 border-2 border-black p-2 font-mono focus:outline-none focus:ring-2 focus:ring-gray-400"
+                    value={scannedId}
+                    onChange={e => setScannedId(e.target.value)}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-gray-100 p-6 border-2 border-black shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] flex flex-col">
+              {selectedItem ? (
+                <form onSubmit={handleSubmit} className="flex-1 flex flex-col">
+                  <div className="bg-white p-4 border border-black mb-6">
+                    <div className="text-xs text-gray-500 font-mono mb-1">{selectedItem.id}</div>
+                    <h3 className="text-2xl font-black mb-4">{selectedItem.name}</h3>
+                    <div className="flex justify-between items-center bg-gray-50 p-3 border border-gray-200">
+                      <span className="font-bold text-gray-600">現在の在庫数</span>
+                      <span className="text-2xl font-bold">{currentStock}</span>
+                    </div>
+                  </div>
+
+                  <div className="mb-6">
+                    <label className="block text-sm font-bold mb-2">
+                      {isOut ? '出庫する数量' : '入庫する数量'}
+                    </label>
+                    <div className="flex items-center gap-4">
+                      <button type="button" onClick={() => setQuantity(Math.max(1, quantity - 1))} className="p-3 border-2 border-black bg-white hover:bg-gray-200">-</button>
+                      <input 
+                        type="number" min="1" required
+                        className="flex-1 text-center text-2xl font-black border-2 border-black p-2 focus:outline-none"
+                        value={quantity}
+                        onChange={e => setQuantity(Number(e.target.value))}
+                      />
+                      <button type="button" onClick={() => setQuantity(quantity + 1)} className="p-3 border-2 border-black bg-white hover:bg-gray-200">+</button>
+                    </div>
+                  </div>
+
+                  <div className="mt-auto">
+                    {message.text && (
+                      <div className={`p-3 mb-4 font-bold text-sm border-2 ${message.type === 'error' ? 'border-red-600 bg-red-50 text-red-600' : 'border-black bg-black text-white'}`}>
+                        {message.text}
+                      </div>
+                    )}
+                    <button 
+                      type="submit" 
+                      disabled={isProcessing}
+                      className={`w-full py-4 text-lg font-black tracking-widest transition-all ${
+                        isOut ? 'bg-white text-black border-4 border-black hover:bg-gray-100 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] hover:translate-y-1 hover:shadow-none' : 'bg-black text-white border-4 border-black hover:bg-gray-800 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] hover:translate-y-1 hover:shadow-none'
+                      } disabled:opacity-50`}
+                    >
+                      {isProcessing ? '処理中...' : isOut ? '出庫を確定する' : '入庫を確定する'}
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <div className="flex-1 flex flex-col items-center justify-center text-gray-400">
+                  <QrCode size={64} className="mb-4 opacity-50" />
+                  <p className="font-bold text-lg text-black">スキャン待ち...</p>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    // ==========================================
+    // Mobile View
+    // ==========================================
+    function MobileActionView({ scannedId, items, stockLevels, batches, user, onClose }) {
+      const [activeTab, setActiveTab] = useState('info'); // 'info' | 'in' | 'out'
+      const [quantity, setQuantity] = useState(1);
+      const [message, setMessage] = useState(null);
+      const [isProcessing, setIsProcessing] = useState(false);
+
+      const item = items.find(i => i.id === scannedId);
+      const currentStock = item ? (stockLevels[item.id] || 0) : 0;
+
+      if (!item) {
+        return (
+          <div className="min-h-screen bg-gray-100 p-6 flex flex-col items-center justify-center text-center">
+            <AlertCircle size={48} className="text-red-600 mb-4" />
+            <h2 className="text-xl font-bold mb-2">商品が見つかりません</h2>
+            <p className="text-gray-500 mb-8">読み込んだQRコードの品番({scannedId})は登録されていません。</p>
+            <button onClick={onClose} className="border-2 border-black bg-white px-6 py-3 font-bold shadow-[4px_4px_0px_0px_rgba(0,0,0,1)]">
+              ダッシュボードへ戻る
+            </button>
+          </div>
+        );
+      }
+
+      const handleAction = async () => {
+        if (quantity <= 0 || isProcessing) return;
+        setIsProcessing(true);
+        setMessage(null);
+
+        try {
+          const isOut = activeTab === 'out';
+          const qty = Number(quantity);
+          const now = Date.now();
+
+          if (isOut) {
+            if (currentStock < qty) throw new Error(`在庫不足 (現在庫: ${currentStock})`);
+            const itemBatches = batches.filter(b => b.itemId === scannedId && b.quantity > 0).sort((a, b) => a.receivedAt - b.receivedAt);
+            let remainingToFulfill = qty;
+
+            for (const batch of itemBatches) {
+              if (remainingToFulfill <= 0) break;
+              const batchRef = doc(db, 'artifacts', appId, 'public', 'data', 'batches', batch.id);
+              if (batch.quantity <= remainingToFulfill) {
+                await updateDoc(batchRef, { quantity: 0 });
+                remainingToFulfill -= batch.quantity;
+              } else {
+                await updateDoc(batchRef, { quantity: batch.quantity - remainingToFulfill });
+                remainingToFulfill = 0;
+              }
+            }
+          } else {
+            await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'batches'), {
+              itemId: scannedId, quantity: qty, receivedAt: now,
+            });
+          }
+
+          await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'transactions'), {
+            type: isOut ? 'out' : 'in', itemId: scannedId, quantity: qty, timestamp: now, userId: user?.uid || 'mobile',
+          });
+
+          setMessage({ type: 'success', text: `${qty}個 ${isOut ? '出庫' : '入庫'}しました。` });
+          setQuantity(1);
+        } catch (err) {
+          console.error(err);
+          setMessage({ type: 'error', text: err.message || "処理に失敗しました。" });
+        } finally {
+          setIsProcessing(false);
+        }
+      };
+
+      return (
+        <div className="min-h-screen bg-gray-100 flex flex-col font-sans">
+          <header className="bg-black text-white p-4 flex items-center justify-between sticky top-0 z-10 shadow-md">
+            <h1 className="font-bold tracking-widest flex items-center gap-2">
+              <Package size={20} /> StockFlow Mobile
+            </h1>
+            <button onClick={onClose} className="p-1 hover:bg-gray-800 rounded">
+              <X size={24} />
+            </button>
+          </header>
+
+          <div className="bg-white p-5 border-b border-gray-200">
+            <div className="text-xs text-gray-500 font-mono mb-1">{item.id}</div>
+            <h2 className="text-2xl font-black leading-tight mb-4">{item.name}</h2>
+            <div className="flex justify-between items-center bg-gray-50 p-3 border-2 border-black">
+              <span className="font-bold text-gray-600">現在庫</span>
+              <span className="text-3xl font-black">{currentStock}</span>
+            </div>
+          </div>
+
+          <div className="flex border-b border-gray-300 bg-white sticky top-[68px] z-10">
+            <button onClick={() => { setActiveTab('info'); setMessage(null); }} className={`flex-1 py-3 text-sm font-bold border-b-4 transition-colors ${activeTab === 'info' ? 'border-black text-black' : 'border-transparent text-gray-400'}`}>詳細情報</button>
+            <button onClick={() => { setActiveTab('in'); setMessage(null); }} className={`flex-1 py-3 text-sm font-bold border-b-4 transition-colors ${activeTab === 'in' ? 'border-black text-black' : 'border-transparent text-gray-400'}`}>入庫</button>
+            <button onClick={() => { setActiveTab('out'); setMessage(null); }} className={`flex-1 py-3 text-sm font-bold border-b-4 transition-colors ${activeTab === 'out' ? 'border-black text-black' : 'border-transparent text-gray-400'}`}>出庫</button>
+          </div>
+
+          <main className="flex-1 p-4 pb-24 overflow-y-auto">
+            {activeTab === 'info' && (
+              <div className="space-y-4">
+                {item.imageUrl && (
+                  <div className="bg-white p-2 border border-gray-200 shadow-sm">
+                    <img src={item.imageUrl} alt={item.name} className="w-full h-auto max-h-64 object-contain" />
+                  </div>
+                )}
+                <div className="bg-white border border-gray-200 shadow-sm overflow-hidden text-sm">
+                  <div className="grid grid-cols-3 border-b border-gray-100">
+                    <div className="col-span-1 bg-gray-50 p-3 font-bold text-gray-600 flex items-center gap-2"><Settings size={14}/> 仕様1</div>
+                    <div className="col-span-2 p-3">{item.spec1 || '-'}</div>
+                  </div>
+                  <div className="grid grid-cols-3 border-b border-gray-100">
+                    <div className="col-span-1 bg-gray-50 p-3 font-bold text-gray-600 flex items-center gap-2"><Settings size={14}/> 仕様2</div>
+                    <div className="col-span-2 p-3">{item.spec2 || '-'}</div>
+                  </div>
+                  <div className="grid grid-cols-3 border-b border-gray-100">
+                    <div className="col-span-1 bg-gray-50 p-3 font-bold text-gray-600 flex items-center gap-2"><Wrench size={14}/> 材質</div>
+                    <div className="col-span-2 p-3">{item.material || '-'}</div>
+                  </div>
+                  <div className="grid grid-cols-3 border-b border-gray-100">
+                    <div className="col-span-1 bg-gray-50 p-3 font-bold text-gray-600 flex items-center gap-2"><MapPin size={14}/> 保管場所</div>
+                    <div className="col-span-2 p-3 font-bold">{item.location || '-'}</div>
+                  </div>
+                  <div className="grid grid-cols-3 border-b border-gray-100">
+                    <div className="col-span-1 bg-gray-50 p-3 font-bold text-gray-600">仕掛数</div>
+                    <div className="col-span-2 p-3">{item.wip || 0}</div>
+                  </div>
+                  <div className="grid grid-cols-3">
+                    <div className="col-span-1 bg-gray-50 p-3 font-bold text-gray-600">引当数</div>
+                    <div className="col-span-2 p-3">{item.allocated || 0}</div>
+                  </div>
+                </div>
+                {item.drawingUrl && (
+                  <a href={item.drawingUrl} target="_blank" rel="noopener noreferrer" className="w-full bg-white border-2 border-black flex items-center justify-between p-4 font-bold active:bg-gray-100">
+                    <span className="flex items-center gap-2"><FileText size={20} /> 図面を開く</span>
+                    <span className="text-gray-400">→</span>
+                  </a>
+                )}
+              </div>
+            )}
+
+            {(activeTab === 'in' || activeTab === 'out') && (
+              <div className="bg-white p-6 border border-gray-200 shadow-sm mt-2">
+                <h3 className="text-lg font-bold mb-4 text-center border-b pb-2">
+                  {activeTab === 'in' ? '入庫する数量を入力' : '出庫する数量を入力'}
+                </h3>
+                <div className="flex items-center gap-4 mb-8">
+                  <button onClick={() => setQuantity(Math.max(1, quantity - 1))} className="w-14 h-14 bg-gray-100 border-2 border-black font-bold text-xl active:bg-gray-200">-</button>
+                  <input type="number" min="1" className="flex-1 h-14 text-center text-3xl font-black border-2 border-black focus:outline-none" value={quantity} onChange={e => setQuantity(Number(e.target.value))} />
+                  <button onClick={() => setQuantity(quantity + 1)} className="w-14 h-14 bg-gray-100 border-2 border-black font-bold text-xl active:bg-gray-200">+</button>
+                </div>
+                {message && (
+                  <div className={`p-4 mb-6 font-bold text-sm border-2 ${message.type === 'error' ? 'border-red-600 bg-red-50 text-red-600' : 'border-black bg-black text-white'}`}>{message.text}</div>
+                )}
+                <button 
+                  onClick={handleAction} disabled={isProcessing}
+                  className={`w-full py-4 text-xl font-black tracking-widest border-4 border-black active:translate-y-1 transition-transform ${activeTab === 'out' ? 'bg-white text-black shadow-[4px_4px_0px_0px_rgba(0,0,0,1)]' : 'bg-black text-white shadow-[4px_4px_0px_0px_rgba(0,0,0,1)]'} disabled:opacity-50`}
+                >
+                  {isProcessing ? '処理中...' : activeTab === 'out' ? '出庫 確定' : '入庫 確定'}
+                </button>
+              </div>
+            )}
+          </main>
+        </div>
+      );
+    }
+
+    // ==========================================
+    // Stocktake View
+    // ==========================================
+    function Stocktake({ items, stockLevels, batches, user, stocktakeReports }) {
+      const [activeTab, setActiveTab] = useState('new'); // 'new' | 'history'
+      const [actualCounts, setActualCounts] = useState({});
+      const [accountingAmountStr, setAccountingAmountStr] = useState('');
+      const [isProcessing, setIsProcessing] = useState(false);
+      const [message, setMessage] = useState(null);
+      const [showDetails, setShowDetails] = useState(false);
+      
+      const fileInputRef = useRef(null);
+
+      useEffect(() => {
+        const initial = {};
+        items.forEach(item => { initial[item.id] = stockLevels[item.id] || 0; });
+        setActualCounts(initial);
+      }, [items, stockLevels, activeTab]);
+
+      const handleCountChange = (id, val) => setActualCounts(prev => ({ ...prev, [id]: Number(val) }));
+
+      const handleCSVUpload = (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+        if (!file.name.toLowerCase().endsWith('.csv')) {
+          setMessage({ type: 'error', text: 'CSVファイルを選択してください。' });
+          return;
+        }
+
+        const reader = new FileReader();
+        reader.readAsText(file, 'Shift_JIS'); 
+        reader.onload = (event) => {
+          try {
+            const text = event.target.result;
+            const lines = text.split(/\r?\n/).filter(line => line.trim() !== '');
+            if (lines.length < 2) throw new Error('データがありません');
+            
+            const parseCSVLine = (lineText) => {
+              let cols = []; let inQuotes = false; let currentCol = '';
+              for(let i=0; i<lineText.length; i++) {
+                let char = lineText[i];
+                if(char === '"') inQuotes = !inQuotes;
+                else if(char === ',' && !inQuotes) { cols.push(currentCol); currentCol = ''; }
+                else { currentCol += char; }
+              }
+              cols.push(currentCol);
+              return cols.map(c => c.replace(/^"|"$/g, '').trim());
+            };
+
+            const headers = parseCSVLine(lines[0]);
+            const idIdx = headers.findIndex(h => h.includes('品目CD') || h.includes('ID') || h === '品番');
+            const actualIdx = headers.findIndex(h => h.includes('実在庫') || h.includes('棚卸') || h.includes('現在庫') || h === '在庫数');
+
+            if (idIdx === -1 || actualIdx === -1) throw new Error('品番または実在庫数の列が見つかりません');
+
+            const newCounts = { ...actualCounts };
+            let updatedCount = 0;
+            for (let i = 1; i < lines.length; i++) {
+              const cols = parseCSVLine(lines[i]);
+              const id = cols[idIdx];
+              const val = cols[actualIdx];
+              if (id && val !== undefined && val !== "") {
+                newCounts[id] = Number(val);
+                updatedCount++;
+              }
+            }
+            setActualCounts(newCounts);
+            setMessage({ type: 'success', text: `CSVから ${updatedCount} 件の実在庫を取り込みました。プレビューを確認してください。` });
+          } catch (err) {
+            console.error(err);
+            setMessage({ type: 'error', text: `読み込みエラー: ${err.message}` });
+          }
+        };
+        e.target.value = null;
+      };
+
+      const reportData = useMemo(() => {
+        const grouped = {};
+        let totalTheoryQty = 0;
+        let totalActualQty = 0;
+        let totalTheoryAmount = 0;
+        let totalActualAmount = 0;
+
+        const accAmount = Number(accountingAmountStr) || 0;
+
+        items.forEach(item => {
+          const prefix = (item.id || "ETC").substring(0, 3).toUpperCase();
+          if (!grouped[prefix]) {
+            grouped[prefix] = { prefix, theoryQty: 0, actualQty: 0, theoryAmount: 0, actualAmount: 0, items: [] };
+          }
+          
+          const theoryQty = stockLevels[item.id] || 0;
+          const actualQty = actualCounts[item.id] === undefined ? theoryQty : actualCounts[item.id];
+          const price = item.price || 0;
+          
+          const theoryAmt = theoryQty * price;
+          const actualAmt = actualQty * price;
+          
+          grouped[prefix].theoryQty += theoryQty;
+          grouped[prefix].actualQty += actualQty;
+          grouped[prefix].theoryAmount += theoryAmt;
+          grouped[prefix].actualAmount += actualAmt;
+          grouped[prefix].items.push({ ...item, theoryQty, actualQty, theoryAmt, actualAmt });
+          
+          totalTheoryQty += theoryQty;
+          totalActualQty += actualQty;
+          totalTheoryAmount += theoryAmt;
+          totalActualAmount += actualAmt;
+        });
+
+        const categories = Object.values(grouped).sort((a, b) => a.prefix.localeCompare(b.prefix));
+        const inventoryLoss = totalTheoryAmount - totalActualAmount;
+        const accountingDiff = totalActualAmount - accAmount;
+
+        return { categories, totalTheoryQty, totalActualQty, totalTheoryAmount, totalActualAmount, inventoryLoss, accountingDiff, accAmount };
+      }, [items, stockLevels, actualCounts, accountingAmountStr]);
+
+      const handleComplete = async () => {
+        if (!confirm("棚卸を確定し、報告書を保存してシステム在庫を更新します。よろしいですか？")) return;
+        setIsProcessing(true);
+        const now = Date.now();
+        let adjustmentsMade = 0;
+
+        try {
+          for (const item of items) {
+            const theory = stockLevels[item.id] || 0;
+            const actual = actualCounts[item.id];
+            const diff = actual - theory;
+
+            if (diff !== 0) {
+              if (diff > 0) {
+                await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'batches'), { itemId: item.id, quantity: diff, receivedAt: now, note: '棚卸プラス調整' });
+              } else if (diff < 0) {
+                let qtyToRemove = Math.abs(diff);
+                const itemBatches = batches.filter(b => b.itemId === item.id && b.quantity > 0).sort((a, b) => a.receivedAt - b.receivedAt);
+                for (const batch of itemBatches) {
+                  if (qtyToRemove <= 0) break;
+                  const batchRef = doc(db, 'artifacts', appId, 'public', 'data', 'batches', batch.id);
+                  if (batch.quantity <= qtyToRemove) {
+                    await updateDoc(batchRef, { quantity: 0 });
+                    qtyToRemove -= batch.quantity;
+                  } else {
+                    await updateDoc(batchRef, { quantity: batch.quantity - qtyToRemove });
+                    qtyToRemove = 0;
+                  }
+                }
+              }
+              await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'transactions'), { type: 'adjustment', itemId: item.id, quantity: diff, timestamp: now, userId: user.uid, note: `棚卸調整 (理論:${theory} → 実:${actual})` });
+              adjustmentsMade++;
+            }
+          }
+
+          const reportToSave = {
+            timestamp: now,
+            dateString: new Date(now).toISOString(),
+            accountingAmount: reportData.accAmount,
+            totalTheoryAmount: reportData.totalTheoryAmount,
+            totalActualAmount: reportData.totalActualAmount,
+            inventoryLoss: reportData.inventoryLoss,
+            accountingDiff: reportData.accountingDiff,
+            categories: reportData.categories.map(c => ({
+              prefix: c.prefix, theoryAmount: c.theoryAmount, actualAmount: c.actualAmount
+            })),
+            userId: user.uid,
+            adjustmentsMade
+          };
+          await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'stocktakes'), reportToSave);
+
+          setMessage({ type: 'success', text: `棚卸報告書を保存し、${adjustmentsMade}件の在庫データを更新しました。` });
+          setActiveTab('history');
+          
+        } catch (err) {
+          console.error(err);
+          setMessage({ type: 'error', text: "棚卸処理中にエラーが発生しました。" });
+        } finally {
+          setIsProcessing(false);
+        }
+      };
+
+      const handleDeleteReport = async (id) => {
+        if (confirm("この過去の報告書を削除しますか？\n※注意: 在庫数自体は元に戻りません。記録のみ削除されます。")) {
+          try { await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'stocktakes', id)); } catch(e) { alert("削除に失敗しました"); }
+        }
+      };
+
+      const lastReport = stocktakeReports[0];
+
+      return (
+        <div className="space-y-6">
+          <header className="mb-6 border-b-2 border-black pb-4 flex justify-between items-end">
+            <div>
+              <h2 className="text-3xl font-black tracking-tight">棚卸・集計報告</h2>
+              <p className="text-gray-500 mt-1">実在庫を反映させ、経営層向けの集計報告書を作成・保存します。</p>
+            </div>
+          </header>
+
+          <div className="flex border-b-2 border-black mb-6">
+            <button onClick={() => setActiveTab('new')} className={`px-6 py-3 font-bold border-2 border-b-0 border-transparent transition-colors ${activeTab === 'new' ? 'bg-black text-white border-black' : 'text-gray-500 hover:text-black'}`}>新規 棚卸報告の作成</button>
+            <button onClick={() => setActiveTab('history')} className={`px-6 py-3 font-bold border-2 border-b-0 border-transparent transition-colors ${activeTab === 'history' ? 'bg-black text-white border-black' : 'text-gray-500 hover:text-black'}`}>過去の報告書履歴</button>
+          </div>
+
+          {message && <div className={`p-4 font-bold border-2 mb-6 ${message.type === 'success' ? 'border-black bg-black text-white' : 'border-red-600 bg-red-50 text-red-600'}`}>{message.text}</div>}
+
+          {activeTab === 'new' && (
+            <div className="space-y-8">
+              <div className="bg-gray-100 p-4 border-2 border-black flex flex-wrap items-center justify-between gap-4 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)]">
+                <div className="flex items-center gap-4">
+                  <div>
+                    <label className="block text-xs font-bold mb-1 text-gray-600">経理データ (帳簿金額)</label>
+                    <div className="flex items-center border-2 border-black bg-white">
+                      <span className="px-3 text-gray-500 font-bold">¥</span>
+                      <input type="number" min="0" placeholder="手入力" className="p-2 w-32 focus:outline-none font-bold" value={accountingAmountStr} onChange={e => setAccountingAmountStr(e.target.value)} />
+                    </div>
+                  </div>
+                  <div className="hidden md:block w-px h-10 bg-gray-300 mx-2"></div>
+                  <div>
+                    <label className="block text-xs font-bold mb-1 text-gray-600">実在庫データ (CSV)</label>
+                    <input type="file" accept=".csv" ref={fileInputRef} onChange={handleCSVUpload} className="hidden" />
+                    <button onClick={() => fileInputRef.current?.click()} className="bg-white border-2 border-black px-4 py-2 font-bold flex items-center gap-2 hover:bg-gray-200 transition-colors">
+                      <UploadCloud size={18} /> CSV一括読み込み
+                    </button>
+                  </div>
+                </div>
+                
+                <button onClick={handleComplete} disabled={isProcessing} className="bg-black text-white px-8 py-3 font-black tracking-widest border-2 border-black hover:bg-white hover:text-black transition-colors disabled:opacity-50">
+                  {isProcessing ? '処理中...' : '確定してデータを保存する'}
+                </button>
+              </div>
+
+              <div className="border-4 border-black bg-white p-8 shadow-[8px_8px_0px_0px_rgba(0,0,0,1)] font-serif relative">
+                 <div className="text-center border-b-4 border-black pb-6 mb-8">
+                    <h2 className="text-3xl font-black tracking-widest mb-2">棚卸集計 報告書</h2>
+                    <div className="flex justify-between items-end mt-4 text-sm font-sans">
+                      <div className="text-gray-500 font-bold">
+                        {lastReport ? `前回棚卸: ${new Date(lastReport.timestamp).toLocaleDateString('ja-JP')} (総額: ¥${lastReport.totalActualAmount.toLocaleString()})` : '初回棚卸'}
+                      </div>
+                      <div className="text-right">
+                        <p className="font-bold">報告日: {new Date().toLocaleDateString('ja-JP')}</p>
+                        <p className="text-gray-500">システム算出プレビュー</p>
+                      </div>
+                    </div>
+                 </div>
+
+                 <div className="grid grid-cols-1 md:grid-cols-2 gap-8 mb-12 font-sans">
+                   <div className="border-2 border-black p-6 bg-gray-50">
+                     <h3 className="font-bold text-lg border-b-2 border-black pb-2 mb-4">在庫金額 サマリー</h3>
+                     <div className="flex justify-between items-center mb-2">
+                       <span className="text-gray-600">理論在庫 総額 (システム)</span>
+                       <span className="text-xl font-bold">¥{reportData.totalTheoryAmount.toLocaleString()}</span>
+                     </div>
+                     <div className="flex justify-between items-center mb-4">
+                       <span className="text-black font-bold">実在庫 総額 (棚卸結果)</span>
+                       <span className="text-2xl font-black border-b-2 border-black">¥{reportData.totalActualAmount.toLocaleString()}</span>
+                     </div>
+                     <div className={`flex justify-between items-center p-2 font-bold ${reportData.inventoryLoss > 0 ? 'bg-red-100 text-red-700 border border-red-300' : 'bg-green-100 text-green-700 border border-green-300'}`}>
+                       <span>棚卸減耗損 (差異)</span>
+                       <span>{reportData.inventoryLoss > 0 ? '▲' : '+' } ¥{Math.abs(reportData.inventoryLoss).toLocaleString()}</span>
+                     </div>
+                   </div>
+
+                   <div className="border-2 border-black p-6 bg-gray-50">
+                     <h3 className="font-bold text-lg border-b-2 border-black pb-2 mb-4">経理データ 突合</h3>
+                     <div className="flex justify-between items-center mb-2">
+                       <span className="text-gray-600">実在庫 総額</span>
+                       <span className="text-xl font-bold">¥{reportData.totalActualAmount.toLocaleString()}</span>
+                     </div>
+                     <div className="flex justify-between items-center mb-4">
+                       <span className="text-black font-bold">経理帳簿 金額</span>
+                       <span className="text-xl font-bold">¥{reportData.accAmount.toLocaleString()}</span>
+                     </div>
+                     <div className={`flex justify-between items-center p-2 font-bold ${reportData.accountingDiff !== 0 ? 'bg-yellow-100 text-yellow-800 border border-yellow-400' : 'bg-gray-200 border border-gray-400'}`}>
+                       <span>帳簿との差異</span>
+                       <span>{reportData.accountingDiff > 0 ? '+' : '' } ¥{reportData.accountingDiff.toLocaleString()}</span>
+                     </div>
+                   </div>
+                 </div>
+
+                 <h3 className="font-bold text-xl mb-4 font-sans flex items-center gap-2"><FileBarChart size={20} /> カテゴリ別 集計 (品番先頭3文字)</h3>
+                 <div className="border-2 border-black overflow-x-auto mb-8 font-sans">
+                   <table className="w-full text-left border-collapse">
+                     <thead>
+                       <tr className="bg-black text-white">
+                         <th className="p-3 font-bold border-r border-gray-700">カテゴリ (頭3文字)</th>
+                         <th className="p-3 font-bold text-right border-r border-gray-700">理論金額</th>
+                         <th className="p-3 font-bold text-right border-r border-gray-700">実金額</th>
+                         <th className="p-3 font-bold text-right">差異金額</th>
+                       </tr>
+                     </thead>
+                     <tbody className="divide-y divide-gray-300">
+                       {reportData.categories.map(c => {
+                         const diff = c.actualAmount - c.theoryAmount;
+                         return (
+                           <tr key={c.prefix} className="hover:bg-gray-100">
+                             <td className="p-3 font-bold border-r border-gray-300">{c.prefix}</td>
+                             <td className="p-3 text-right border-r border-gray-300">¥{c.theoryAmount.toLocaleString()}</td>
+                             <td className="p-3 text-right font-bold border-r border-gray-300">¥{c.actualAmount.toLocaleString()}</td>
+                             <td className={`p-3 text-right font-bold ${diff < 0 ? 'text-red-600' : diff > 0 ? 'text-blue-600' : 'text-gray-400'}`}>
+                               {diff > 0 ? '+' : ''}{diff === 0 ? '-' : `¥${diff.toLocaleString()}`}
+                             </td>
+                           </tr>
+                         );
+                       })}
+                     </tbody>
+                     <tfoot>
+                       <tr className="bg-gray-200 font-black border-t-2 border-black">
+                         <td className="p-3 border-r border-gray-300">総計</td>
+                         <td className="p-3 text-right border-r border-gray-300">¥{reportData.totalTheoryAmount.toLocaleString()}</td>
+                         <td className="p-3 text-right border-r border-gray-300">¥{reportData.totalActualAmount.toLocaleString()}</td>
+                         <td className="p-3 text-right">¥{(reportData.totalActualAmount - reportData.totalTheoryAmount).toLocaleString()}</td>
+                       </tr>
+                     </tfoot>
+                   </table>
+                 </div>
+
+                 <div className="font-sans border-t-2 border-dashed border-gray-400 pt-6 mt-8">
+                   <button onClick={() => setShowDetails(!showDetails)} className="w-full bg-gray-100 border-2 border-black py-3 font-bold flex justify-center items-center gap-2 hover:bg-gray-200">
+                     {showDetails ? <ChevronUp size={20} /> : <ChevronDown size={20} />} 個別アイテム明細 (手動修正) を{showDetails ? '閉じる' : '開く'}
+                   </button>
+
+                   {showDetails && (
+                     <div className="mt-4 border-2 border-black overflow-x-auto max-h-[500px] overflow-y-auto">
+                        <table className="w-full text-left border-collapse text-sm whitespace-nowrap">
+                          <thead className="sticky top-0 bg-white shadow-sm outline outline-1 outline-black z-10">
+                            <tr className="bg-gray-200">
+                              <th className="p-2 font-bold border-r border-gray-400">品番</th>
+                              <th className="p-2 font-bold border-r border-gray-400">単価</th>
+                              <th className="p-2 font-bold text-center border-r border-gray-400 text-gray-500">理論数</th>
+                              <th className="p-2 font-bold text-center border-r border-gray-400 bg-yellow-100">実在庫(入力)</th>
+                              <th className="p-2 font-bold text-center">差異数</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-gray-300">
+                            {items.map(item => {
+                              const theory = stockLevels[item.id] || 0;
+                              const actual = actualCounts[item.id] === undefined ? theory : actualCounts[item.id];
+                              const diff = actual - theory;
+                              return (
+                                <tr key={item.id} className="hover:bg-gray-50">
+                                  <td className="p-2 border-r border-gray-300"><div className="font-bold">{item.name}</div><div className="text-xs font-mono text-gray-500">{item.id}</div></td>
+                                  <td className="p-2 border-r border-gray-300 text-right">¥{(item.price||0).toLocaleString()}</td>
+                                  <td className="p-2 text-center text-gray-500 border-r border-gray-300">{theory}</td>
+                                  <td className="p-2 text-center border-r border-gray-300 bg-yellow-50">
+                                    <input type="number" min="0" className="w-20 text-center font-bold border border-black p-1 focus:outline-none" value={actual} onChange={(e) => handleCountChange(item.id, e.target.value)} />
+                                  </td>
+                                  <td className="p-2 text-center">
+                                    <span className={`font-bold px-2 py-1 text-xs ${diff === 0 ? 'text-gray-300' : diff > 0 ? 'bg-blue-100 text-blue-800' : 'bg-red-100 text-red-800'}`}>
+                                      {diff > 0 ? `+${diff}` : diff}
+                                    </span>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                     </div>
+                   )}
+                 </div>
+              </div>
+            </div>
+          )}
+
+          {activeTab === 'history' && (
+            <div className="space-y-6">
+              {stocktakeReports.length === 0 ? (
+                <div className="bg-white border-2 border-black p-8 text-center text-gray-500">過去の報告書はありません。</div>
+              ) : (
+                stocktakeReports.map(report => (
+                  <div key={report.id} className="bg-white border-2 border-black p-6 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] relative">
+                    <button onClick={() => handleDeleteReport(report.id)} className="absolute top-4 right-4 p-2 text-gray-400 hover:text-red-600 transition-colors" title="この履歴を削除"><Trash2 size={20}/></button>
+                    <div className="flex justify-between items-start mb-4 border-b pb-2">
+                      <div>
+                        <h3 className="text-xl font-black">{new Date(report.timestamp).toLocaleDateString('ja-JP')} 棚卸報告書</h3>
+                        <p className="text-sm text-gray-500 font-mono mt-1">ID: {report.id}</p>
+                      </div>
+                      <div className="text-right text-sm">
+                        <span className="bg-black text-white px-2 py-1 font-bold">更新アイテム数: {report.adjustmentsMade}件</span>
+                      </div>
+                    </div>
+                    
+                    <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-4">
+                      <div className="bg-gray-50 p-3 border border-gray-200">
+                        <div className="text-xs text-gray-500 font-bold mb-1">理論在庫総額</div>
+                        <div className="text-lg font-bold">¥{(report.totalTheoryAmount||0).toLocaleString()}</div>
+                      </div>
+                      <div className="bg-white p-3 border-2 border-black shadow-[2px_2px_0px_0px_rgba(0,0,0,1)]">
+                        <div className="text-xs text-black font-bold mb-1">実在庫総額</div>
+                        <div className="text-xl font-black">¥{(report.totalActualAmount||0).toLocaleString()}</div>
+                      </div>
+                      <div className="bg-gray-50 p-3 border border-gray-200">
+                        <div className="text-xs text-gray-500 font-bold mb-1">経理帳簿金額</div>
+                        <div className="text-lg font-bold">¥{(report.accountingAmount||0).toLocaleString()}</div>
+                      </div>
+                      <div className="bg-gray-50 p-3 border border-gray-200">
+                        <div className="text-xs text-gray-500 font-bold mb-1">帳簿との差異</div>
+                        <div className={`text-lg font-bold ${report.accountingDiff < 0 ? 'text-red-600' : ''}`}>¥{(report.accountingDiff||0).toLocaleString()}</div>
+                      </div>
+                    </div>
+
+                    <details className="group">
+                      <summary className="cursor-pointer font-bold text-sm text-blue-600 hover:underline mb-2 outline-none">カテゴリ別内訳を見る</summary>
+                      <div className="mt-2 text-sm border border-gray-300 p-4 bg-gray-50 overflow-x-auto">
+                        <table className="w-full text-left whitespace-nowrap">
+                          <thead>
+                            <tr className="border-b border-gray-400">
+                              <th className="pb-2">カテゴリ</th><th className="pb-2 text-right">理論</th><th className="pb-2 text-right">実数</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {(report.categories||[]).map(c => (
+                              <tr key={c.prefix} className="border-b border-gray-200 last:border-0">
+                                <td className="py-2 font-bold">{c.prefix}</td>
+                                <td className="py-2 text-right text-gray-500">¥{c.theoryAmount.toLocaleString()}</td>
+                                <td className="py-2 text-right font-bold">¥{c.actualAmount.toLocaleString()}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </details>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // ==========================================
+    // History View
+    // ==========================================
+    function TransactionHistory({ transactions, items }) {
+      return (
+        <div className="space-y-6">
+          <header className="mb-8 border-b-2 border-black pb-4">
+            <h2 className="text-3xl font-black tracking-tight">入出庫履歴</h2>
+            <p className="text-gray-500 mt-1">すべての操作ログ（入庫・出庫・棚卸調整）を確認できます。</p>
+          </header>
+          <div className="bg-white border border-black shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] overflow-x-auto">
+            <table className="w-full text-left border-collapse whitespace-nowrap">
+              <thead>
+                <tr className="bg-black text-white">
+                  <th className="p-4 font-bold text-sm">日時</th><th className="p-4 font-bold text-sm">種別</th><th className="p-4 font-bold text-sm">商品</th><th className="p-4 font-bold text-sm text-right">数量</th><th className="p-4 font-bold text-sm text-right">ユーザー / 備考</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-200 text-sm">
+                {transactions.map(tx => {
+                  const item = items.find(i => i.id === tx.itemId);
+                  const date = new Date(tx.timestamp);
+                  let typeLabel = ''; let typeClass = '';
+                  if (tx.type === 'in') { typeLabel = '入庫'; typeClass = 'bg-gray-200 text-black border border-black font-bold px-2 py-1 text-xs'; }
+                  if (tx.type === 'out') { typeLabel = '出庫'; typeClass = 'bg-white text-black border border-black font-bold px-2 py-1 text-xs'; }
+                  if (tx.type === 'adjustment') { typeLabel = '調整'; typeClass = 'bg-black text-white font-bold px-2 py-1 text-xs'; }
+                  const isInc = tx.type === 'in' || (tx.type === 'adjustment' && tx.quantity > 0);
+                  return (
+                    <tr key={tx.id} className="hover:bg-gray-50">
+                      <td className="p-4 text-gray-600">{date.toLocaleDateString('ja-JP')} <span className="text-xs">{date.toLocaleTimeString('ja-JP')}</span></td>
+                      <td className="p-4"><span className={typeClass}>{typeLabel}</span></td>
+                      <td className="p-4"><div className="font-bold">{item ? item.name : '削除済商品'}</div><div className="text-xs text-gray-500 font-mono">{tx.itemId}</div></td>
+                      <td className={`p-4 text-right font-bold text-lg`}>{isInc && tx.type === 'adjustment'? '+' : ''}{tx.quantity}</td>
+                      <td className="p-4 text-right text-xs text-gray-500 max-w-[150px] truncate" title={tx.note || tx.userId}>{tx.note || tx.userId.substring(0,8)}</td>
+                    </tr>
+                  );
+                })}
+                {transactions.length === 0 && (<tr><td colSpan="5" className="p-8 text-center text-gray-500">履歴データがありません</td></tr>)}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      );
+    }
+
+    // ==========================================
+    // Reactアプリの起動 (マウント処理)
+    // ==========================================
+    const rootElement = document.getElementById('root');
+    const root = createRoot(rootElement);
+    root.render(<App />);
+  </script>
+</body>
+</html>
